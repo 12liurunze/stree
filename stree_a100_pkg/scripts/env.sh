@@ -13,4 +13,6 @@ export RUNS=${RUNS:-$PKG/runs}
 export RHEO_EXT_DIR=${RHEO_EXT_DIR:-$PKG/.rheo_ext_build}   # JIT build dir of the CUDA extension (sampling / verification kernels)
 export RHEO_MAX_ROWS=${RHEO_MAX_ROWS:-4096}             # draft buffers: rows per rank = running requests x topk
 # nvcc for JIT (flashinfer + our extension); must match torch's CUDA major version. setup/install_env.sh writes this.
-[ -f "$PKG/setup/cuda_home.sh" ] && source "$PKG/setup/cuda_home.sh"
+# "if" rather than "&&": cuda_home.sh does not exist before the first install, and a trailing false
+# test makes sourcing this file return non-zero, which aborts any caller that runs under "set -e".
+if [ -f "$PKG/setup/cuda_home.sh" ]; then source "$PKG/setup/cuda_home.sh"; fi

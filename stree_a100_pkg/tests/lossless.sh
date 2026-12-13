@@ -5,8 +5,12 @@
 # tests/lossless_test.py runs chi2 of every run vs ref.
 #   GPU=0 bash tests/lossless.sh        -> runs/lossless/{*.json,*.client.out,*.server.log,report.txt}
 set -u
+# Capture the caller's MODEL first: env.sh exports MODEL=${MODEL:-$MODEL_35B}, so after sourcing it
+# MODEL is always set and a ${MODEL:-$MODEL_4B} default below would never apply - this test would
+# then silently run the 35B on one GPU with TP=1 instead of the 4B it documents.
+MODEL_ARG=${MODEL:-}
 source "$(dirname "$0")/../scripts/env.sh"
-MODEL=${MODEL:-$MODEL_4B}; TP=${TP:-1}
+MODEL=${MODEL_ARG:-$MODEL_4B}; TP=${TP:-1}
 OUT=$RUNS/lossless${TAG:-}; mkdir -p "$OUT"; PORT=${PORT:-31900}; GPU=${GPU:-0}
 CHAIN="--speculative-algorithm NEXTN --speculative-num-steps 7 --speculative-eagle-topk 1 --speculative-num-draft-tokens 8"
 K2="--speculative-algorithm NEXTN --speculative-num-steps 7 --speculative-eagle-topk 2 --speculative-num-draft-tokens 8"
