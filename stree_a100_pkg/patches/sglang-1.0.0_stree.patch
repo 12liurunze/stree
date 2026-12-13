@@ -1,0 +1,1697 @@
+--- a/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py
++++ b/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py
+@@ -233,6 +233,9 @@
+     DISABLE_STATE_UPDATE: tl.constexpr = False,
+     CACHE_INTERMEDIATE_STATES: tl.constexpr = False,
+     HAS_EAGLE_TREE_CUSTOM_ATTN_MASK: tl.constexpr = False,
++    TREE_T: tl.constexpr = 1,
++    TREE_STASH: tl.constexpr = False,
++    TREE_REPLAY: tl.constexpr = False,
+     # ReplaySSM fused ring-write. Pointers stay None and CACHE_RING False for
+     # decode / flag-off -> byte-identical. The gate ring layout follows IS_KDA
+     # (see the store below).
+@@ -347,6 +350,47 @@
+         parent_idx_tokens = tl.load(
+             retrieve_parent_token_base, mask=mask_retrieve, other=0
+         )
++        # DFS preorder (siblings by index) over the request's TREE_T-padded tree. The root's
++        # parent entry is unset, so mask it.
++        tt = tl.arange(0, TREE_T)
++        tmask = tt < T
++        p_par = retrieve_parent_token_ptr + i_n * stride_retrieve_parent_token_seq
++        par_v = tl.load(p_par + tt * stride_retrieve_parent_token_token, mask=tmask & (tt > 0), other=0).to(tl.int32)
++        par_v = tl.where((tt > 0) & tmask, par_v, 0)
++        dep = (tt > 0).to(tl.int32)
++        cur = par_v
++        for _d in range(0, T):
++            nz = cur > 0
++            dep += nz.to(tl.int32)
++            cur = tl.where(
++                nz,
++                tl.load(p_par + cur * stride_retrieve_parent_token_token, mask=nz, other=0).to(tl.int32),
++                0,
++            )
++        dfs_key = tl.zeros([TREE_T], dtype=tl.int64)
++        cur = tt
++        dcur = dep
++        for _d in range(0, T):
++            nz = (cur > 0) & tmask
++            pw = tl.full([TREE_T], 1, tl.int64)
++            for _j in range(0, TREE_T - 1):
++                pw = tl.where(_j < (TREE_T - 1 - dcur), pw * TREE_T, pw)
++            dfs_key += tl.where(nz, cur.to(tl.int64) * pw, 0)
++            cur = tl.where(
++                nz,
++                tl.load(p_par + cur * stride_retrieve_parent_token_token, mask=nz, other=0).to(tl.int32),
++                0,
++            )
++            dcur -= nz.to(tl.int32)
++        dfs_pos = tl.sum(
++            ((dfs_key[None, :] < dfs_key[:, None]) & tmask[None, :]).to(tl.int32),
++            axis=1,
++        )
++        q_base, k_base, v_base, b_base, o_base, a_base = p_q, p_k, p_v, p_b, p_o, p_a
++        n_child = tl.sum(
++            ((par_v[None, :] == tt[:, None]) & tmask[None, :] & (tt[None, :] > 0)).to(tl.int32),
++            axis=1,
++        )
+ 
+     # Prepare intermediate state cache index if enabled. int64: the buffer is
+     # contiguous but `cache_idx * cache_steps * HV * K * V` can exceed int32 for
+@@ -356,24 +400,69 @@
+         cache_idx = tl.load(intermediate_state_indices + i_n).to(tl.int64)
+ 
+     step_idx = 0
++    cur_t = 0
++    prev_t = 0
++    stash_t = -1
++    b_s = tl.zeros([BK, BV], dtype=tl.float32)
+     for _ in range(0, T):
+-        # Tree attention: load parent's cached state
++        # Tree attention: visit tokens in DFS preorder; the running state is the parent's
++        # unless the walk backtracked, then load the parent's cached state
+         if HAS_EAGLE_TREE_CUSTOM_ATTN_MASK:
+-            # step_idx == 0 uses b_h from USE_INITIAL_STATE
+-            if step_idx != 0 and cache_idx >= 0:
+-                parent_step_idx = tl.sum(
+-                    tl.where(token_indices == step_idx, parent_idx_tokens, 0)
+-                )
+-                step_offset = parent_step_idx * HV * K * V
+-                cache_ptr = (
+-                    intermediate_states_buffer
+-                    + cache_idx * cache_steps * HV * K * V
+-                    + step_offset
+-                    + i_hv * K * V
+-                    + o_v[None, :] * K
+-                    + o_k[:, None]
+-                )
+-                b_h = tl.load(cache_ptr, mask=mask_h, other=0).to(tl.float32)
++            cur_t = tl.sum(tl.where((dfs_pos == step_idx) & tmask, tt, 0))
++            p_q = q_base + cur_t * stride_q
++            p_k = k_base + cur_t * stride_k
++            p_v = v_base + cur_t * stride_v
++            p_b = b_base + cur_t * stride_b
++            p_o = o_base + cur_t * HV * V
++            p_a = a_base + cur_t * stride_a
++            # step_idx == 0 is the root and uses b_h from USE_INITIAL_STATE
++            if step_idx != 0 and (cache_idx >= 0 or TREE_REPLAY):
++                parent_step_idx = tl.sum(tl.where(tt == cur_t, par_v, 0))
++                if parent_step_idx != prev_t:
++                    if TREE_STASH and parent_step_idx == stash_t:
++                        b_h = b_s
++                    elif TREE_REPLAY:
++                        # no snapshots (ReplaySSM fold): rebuild the parent's state from the checkpoint by replaying
++                        # root..parent with the main loop's exact GDN op order
++                        b_h = tl.zeros([BK, BV], dtype=tl.float32)
++                        r_idx = tl.load(h0_indices + i_n).to(tl.int64)
++                        if r_idx >= 0:
++                            b_h += tl.load(
++                                h0_source + r_idx * stride_h0_source + i_hv * K * V + o_v[None, :] * K + o_k[:, None],
++                                mask=mask_h, other=0,
++                            ).to(tl.float32)
++                        d_par = tl.sum(tl.where(tt == parent_step_idx, dep, 0))
++                        for _r in range(0, d_par + 1):
++                            a_t = parent_step_idx
++                            for _u in range(0, d_par - _r):
++                                a_t = tl.sum(tl.where(tt == a_t, par_v, 0))
++                            r_k = tl.load(k_base + a_t * stride_k, mask=mask_k, other=0).to(tl.float32)
++                            r_v = tl.load(v_base + a_t * stride_v, mask=mask_v, other=0).to(tl.float32)
++                            r_b = tl.load(b_base + a_t * stride_b).to(tl.float32)
++                            r_x = tl.load(a_base + a_t * stride_a).to(tl.float32) + tl.load(p_dt_bias).to(tl.float32)
++                            r_bx = softplus_beta * r_x
++                            r_sp = tl.where(r_bx <= softplus_threshold, (1.0 / softplus_beta) * tl.log(1.0 + tl.exp(r_bx)), r_x)
++                            r_g = -tl.exp(tl.load(p_A_log).to(tl.float32)) * r_sp
++                            r_beta = 1.0 / (1.0 + tl.exp(-r_b))
++                            if USE_QK_L2NORM_IN_KERNEL:
++                                r_k *= 1.0 / tl.sqrt(tl.sum(r_k * r_k) + 1e-6)
++                            b_h *= tl.exp(r_g)
++                            r_v -= tl.sum(b_h * r_k[:, None], 0)
++                            r_v *= r_beta
++                            b_h += r_k[:, None] * r_v[None, :]
++                            if ROUND_STATE_TO_BF16:
++                                b_h = b_h.to(tl.bfloat16).to(tl.float32)
++                    else:
++                        step_offset = parent_step_idx * HV * K * V
++                        cache_ptr = (
++                            intermediate_states_buffer
++                            + cache_idx * cache_steps * HV * K * V
++                            + step_offset
++                            + i_hv * K * V
++                            + o_v[None, :] * K
++                            + o_k[:, None]
++                        )
++                        b_h = tl.load(cache_ptr, mask=mask_h, other=0).to(tl.float32)
+ 
+         # Load inputs
+         b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32)
+@@ -431,17 +520,22 @@
+         # i_hv. step_idx < MAX_CACHE_LEN: absorb-inflated rows can exceed the
+         # ring; the overflow steps are past the committable prefix, so drop them
+         # (writing them would smash the next slot's ring).
++        # tree verify: ring rows are NODE indices (the commit folds the accepted path), chains: step == node
++        if HAS_EAGLE_TREE_CUSTOM_ATTN_MASK:
++            ring_t = cur_t
++        else:
++            ring_t = step_idx
+         if CACHE_RING:
+             if SEPARATE_RING_INDEX:
+                 ring_slot = tl.load(ring_indices + i_n).to(tl.int64)
+             else:
+                 ring_slot = tl.load(h0_indices + i_n).to(tl.int64)
+-            if ring_slot >= 0 and step_idx < MAX_CACHE_LEN:
++            if ring_slot >= 0 and ring_t < MAX_CACHE_LEN:
+                 tl.store(
+                     replayssm_rawv
+                     + ring_slot * stride_rawv_slot
+                     + i_hv * MAX_CACHE_LEN * V
+-                    + step_idx * V
++                    + ring_t * V
+                     + o_v,
+                     b_v.to(replayssm_rawv.dtype.element_ty),
+                     mask=mask_v,
+@@ -451,7 +545,7 @@
+                         replayssm_rawk
+                         + ring_slot * stride_rawk_slot
+                         + i_h * MAX_CACHE_LEN * K
+-                        + step_idx * K
++                        + ring_t * K
+                         + o_k,
+                         b_k.to(replayssm_rawk.dtype.element_ty),
+                         mask=mask_k,
+@@ -467,7 +561,7 @@
+                             replayssm_g
+                             + ring_slot * stride_g_slot
+                             + i_hv * MAX_CACHE_LEN * K
+-                            + step_idx * K
++                            + ring_t * K
+                             + o_k,
+                             b_g,
+                             mask=mask_k,
+@@ -477,7 +571,7 @@
+                             replayssm_g
+                             + ring_slot * stride_g_slot
+                             + i_hv * MAX_CACHE_LEN
+-                            + step_idx,
++                            + ring_t,
+                             b_g,
+                         )
+                     if i_k == 0:
+@@ -485,7 +579,7 @@
+                             replayssm_beta
+                             + ring_slot * stride_beta_slot
+                             + i_hv * MAX_CACHE_LEN
+-                            + step_idx,
++                            + ring_t,
+                             b_beta,
+                         )
+ 
+@@ -551,7 +645,10 @@
+         # Cache intermediate states if enabled
+         if CACHE_INTERMEDIATE_STATES:
+             if cache_idx >= 0:
+-                step_offset = step_idx * HV * K * V
++                if HAS_EAGLE_TREE_CUSTOM_ATTN_MASK:
++                    step_offset = cur_t * HV * K * V
++                else:
++                    step_offset = step_idx * HV * K * V
+                 cache_ptr = (
+                     intermediate_states_buffer
+                     + cache_idx * cache_steps * HV * K * V
+@@ -569,7 +666,12 @@
+         if ROUND_STATE_TO_BF16:
+             b_h = b_h.to(tl.bfloat16).to(tl.float32)
+ 
++        if HAS_EAGLE_TREE_CUSTOM_ATTN_MASK and TREE_STASH:
++            if tl.sum(tl.where(tt == cur_t, n_child, 0)) > 1:
++                b_s = b_h
++                stash_t = cur_t
+         step_idx += 1
++        prev_t = cur_t
+ 
+         # Update pointers for next timestep
+         p_q += stride_q
+@@ -633,6 +735,7 @@
+     # decays and updates through FMA, and a BF16 state pool is rounded after
+     # every token.
+     match_cutedsl_decode: bool = False,
++    tree_replay: bool = False,
+ ):
+     """
+     Fused triton implementation of sigmoid gating delta rule update.
+@@ -688,6 +791,15 @@
+     )
+     if is_kda and _is_sm90 and envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get():
+         BV = _select_bv(V, N * HV, v.device)
++    tree_stash = False
++    if retrieve_parent_token is not None:
++        import os as _os
++
++        # branch-point stash needs a 16-wide V tile (a second fp32 state copy spills at 32); it pays off
++        # from ~8 requests, below that the plain DFS walk is faster
++        tree_stash = _os.environ.get("SGLANG_GDN_TREE_STASH", "1" if N >= 8 else "0") == "1"
++        BV = int(_os.environ.get("SGLANG_GDN_TREE_BV", 16 if tree_stash else BV))
++        num_warps = int(_os.environ.get("SGLANG_GDN_TREE_WARPS", num_warps))
+     BK = triton.next_power_of_2(K)
+     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
+     assert NK == 1, "NK > 1 is not supported yet"
+@@ -698,6 +810,9 @@
+     else:
+         assert scale > 0, "scale must be positive"
+ 
++    if tree_replay:
++        assert retrieve_parent_token is not None and intermediate_states_buffer is None and not is_kda
++        assert not match_cutedsl_decode and lower_bound is None and initial_state_source is not None
+     o = q.new_empty(NK, *v.shape)
+ 
+     # Prepare retrieve_parent_token strides
+@@ -709,6 +824,8 @@
+         stride_retrieve_parent_token_token = 0
+ 
+     NP2_T = triton.next_power_of_2(T)
++    TREE_T = triton.next_power_of_2(retrieve_parent_token.shape[1]) if retrieve_parent_token is not None else 1
++    assert TREE_T <= 16, "DFS tree verify supports <= 16 draft tokens"
+ 
+     split_n_hv_grid = q.device.type == "cuda"
+     grid = (NV, N, HV) if split_n_hv_grid else (NK, NV, N * HV)
+@@ -807,6 +924,9 @@
+         DISABLE_STATE_UPDATE=disable_state_update,
+         CACHE_INTERMEDIATE_STATES=intermediate_states_buffer is not None,
+         HAS_EAGLE_TREE_CUSTOM_ATTN_MASK=retrieve_parent_token is not None,
++        TREE_T=TREE_T,
++        TREE_STASH=tree_stash,
++        TREE_REPLAY=tree_replay,
+         replayssm_rawv=replayssm_rawv,
+         replayssm_rawk=replayssm_rawk,
+         replayssm_g=replayssm_g,
+--- a/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_fold.py
++++ b/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_fold.py
+@@ -50,6 +50,9 @@
+     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+     NULL_BLOCK_ID: tl.constexpr,
+     HAS_TRACK: tl.constexpr,
++    accept_path=None,  # [B, P] int32 node index of committed step t (hedge_v2 tree fold)
++    stride_path: tl.constexpr = 0,
++    HAS_PATH: tl.constexpr = False,
+ ):
+     i_v = tl.program_id(0)
+     i_n = tl.program_id(1)
+@@ -96,7 +99,10 @@
+     b_h = tl.load(p_h0, mask=mask_h, other=0.0).to(tl.float32)
+ 
+     for t in range(0, n_commit):
+-        phys = t.to(tl.int64)
++        if HAS_PATH:
++            phys = tl.load(accept_path + i_n * stride_path + t).to(tl.int64)
++        else:
++            phys = t.to(tl.int64)
+         b_k = tl.load(
+             rawk_cache
+             + state_idx * stride_rawk_slot
+@@ -128,7 +134,7 @@
+         b_h += b_k[:, None] * b_v[None, :]
+ 
+         if HAS_TRACK:
+-            if (t == track_step) and (track_idx > NULL_BLOCK_ID):
++            if (phys == track_step) and (track_idx > NULL_BLOCK_ID):
+                 tl.store(
+                     h0
+                     + track_idx * stride_state_slot
+@@ -156,6 +162,7 @@
+     mamba_steps_to_track: torch.Tensor | None = None,
+     use_qk_l2norm_in_kernel: bool = True,
+     null_block_id: int = -1,
++    accept_path: torch.Tensor | None = None,
+ ) -> None:
+     """Fold every layer's accepted window in one launch (layer packed into
+     grid axis 2); bit-identical to a per-layer loop."""
+@@ -212,6 +219,9 @@
+         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+         NULL_BLOCK_ID=null_block_id,
+         HAS_TRACK=has_track,
++        accept_path=accept_path if accept_path is not None else accept_lens,
++        stride_path=accept_path.stride(0) if accept_path is not None else 0,
++        HAS_PATH=accept_path is not None,
+         num_warps=1,
+         num_stages=3,
+     )
+@@ -227,6 +237,7 @@
+     mamba_steps_to_track: torch.Tensor | None = None,
+     src_indices_raw: torch.Tensor | None = None,
+     null_block_id: int = -1,
++    accept_path: torch.Tensor | None = None,
+ ) -> None:
+     """Fold each layer's accepted window into ``temporal``, then do the usual
+     conv accept-rollback (+ the track-slot conv scatter under extra_buffer)."""
+@@ -249,6 +260,7 @@
+         mamba_track_indices=mamba_track_indices,
+         mamba_steps_to_track=mamba_steps_to_track,
+         null_block_id=null_block_id,
++        accept_path=accept_path,
+     )
+     for conv_states, interm_conv in zip(
+         spec_state.conv, spec_state.intermediate_conv_window
+--- a/sglang/srt/arg_groups/attention_hook.py
++++ b/sglang/srt/arg_groups/attention_hook.py
+@@ -459,7 +459,7 @@
+     # same length and folds via its own fused verify ring-write +
+     # commit_kda_replayssm_after_verify.
+     if cfg.enable_linear_replayssm_spec:
+-        if cfg.speculative_eagle_topk not in (None, 1):
++        if False and cfg.speculative_eagle_topk not in (None, 1):  # hedge_v2: tree fold supported
+             raise ValueError(
+                 "--enable-linear-replayssm-spec requires a linear draft chain "
+                 "(--speculative-eagle-topk in {None, 1}); the chunked verify "
+--- a/sglang/srt/arg_groups/fields/spec.py
++++ b/sglang/srt/arg_groups/fields/spec.py
+@@ -123,6 +123,26 @@
+         "Use block verification for EAGLE/EAGLE3/NEXTN (requires topk=1) or for "
+         "sampled DFLASH/DSPARK drafts, on CUDA or ROCm.",
+     ] = False
++    speculative_tree_children: A[
++        int,
++        "Children per expanded draft node (tree branching factor); 0 = speculative_eagle_topk. "
++        "speculative_eagle_topk then only sets the draft beam (nodes expanded per step).",
++    ] = 0
++    speculative_rheo_m: A[
++        int,
++        "RheoSampling draft trees: number of fixed top tokens per node before the sampled slot (-1 = off).",
++    ] = -1
++    speculative_rheo_support: A[
++        int,
++        "RheoSampling: draft top-S support of the tempered tail proposal.",
++    ] = 128
++    speculative_rheo_verify: A[
++        str,
++        Arg(
++            help="RheoSampling verification: token-level rejection or generalized traversal verification.",
++            choices=["token", "traversal"],
++        ),
++    ] = "token"
+     speculative_token_map: A[
+         Optional[str],
+         "The path of the draft model's small vocab table.",
+--- a/sglang/srt/layers/attention/linear/gdn_backend.py
++++ b/sglang/srt/layers/attention/linear/gdn_backend.py
+@@ -1023,6 +1023,8 @@
+     ) -> bool:
+         # ReplaySSM Triton routes accept strides; the CuTeDSL fold does not.
+         if use_replayssm_fold:
++            if retrieve_parent_token is not None:  # hedge_v2 tree fold: Triton recurrent kernel
++                return True
+             return not self._replayssm_fold_uses_cutedsl(ssm_dtype, draft_token_num)
+         if use_replayssm_spec:
+             return True
+@@ -1863,10 +1865,15 @@
+             fused_sigmoid_gating_delta_rule_update,
+         )
+ 
+-        assert retrieve_parent_token is None, (
+-            "ReplaySSM fold-every-commit supports a linear draft chain only "
+-            "(topk <= 1); EAGLE tree verify must use the recurrent verify."
+-        )
++        if retrieve_parent_token is not None:  # hedge_v2 tree fold
++            return fused_sigmoid_gating_delta_rule_update(
++                A_log=layer.A_log, dt_bias=layer.dt_bias, q=query, k=key, v=value, a=a, b=b,
++                initial_state_source=ssm_states, initial_state_indices=cache_indices, cu_seqlens=query_start_loc,
++                use_qk_l2norm_in_kernel=True, softplus_beta=1.0, softplus_threshold=20.0, is_kda=False,
++                disable_state_update=True, retrieve_parent_token=retrieve_parent_token, tree_replay=True,
++                cache_ring=True, replayssm_rawv=layer_cache.replayssm_rawv, replayssm_rawk=layer_cache.replayssm_rawk,
++                replayssm_g=layer_cache.replayssm_g, replayssm_beta=layer_cache.replayssm_beta,
++            )
+         seq_len = query.shape[1]
+         batch_size = query_start_loc.shape[0] - 1
+         draft_token_num = seq_len // batch_size
+--- a/sglang/srt/models/qwen3_5_mtp.py
++++ b/sglang/srt/models/qwen3_5_mtp.py
+@@ -201,6 +201,18 @@
+         if head is not None and not self.config.tie_word_embeddings:
+             del self.lm_head.weight
+             self.lm_head.weight = head
++        elif (
++            head is not None
++            and self.config.tie_word_embeddings
++            and head.shape[0] != self.model.embed_tokens.weight.shape[0]
++        ):
++            # Truncated draft vocab (--speculative-token-map): untie, so the inputs keep the
++            # full embedding and only the readout uses the hot rows.
++            lm_head = copy.copy(self.model.embed_tokens)
++            lm_head._parameters = dict(lm_head._parameters)
++            del lm_head.weight
++            lm_head.weight = head
++            self.lm_head = lm_head
+         current_platform.empty_cache()
+         current_platform.synchronize()
+ 
+--- a/sglang/srt/speculative/eagle_draft_cuda_graph_runner.py
++++ b/sglang/srt/speculative/eagle_draft_cuda_graph_runner.py
+@@ -210,8 +210,9 @@
+                 (self.max_bs,), self.seq_len_fill_value, dtype=torch.int64
+             )
+             extend_seq_lens = torch.ones((self.max_bs,), dtype=torch.int32)
+-            topk_p = torch.zeros((self.max_bs, self.topk), dtype=torch.float32)
+-            topk_index = torch.zeros((self.max_bs, self.topk), dtype=torch.int64)
++            n_child = get_spec().speculative_tree_children or self.topk
++            topk_p = torch.zeros((self.max_bs, n_child), dtype=torch.float32)
++            topk_index = torch.zeros((self.max_bs, n_child), dtype=torch.int64)
+             draft_probs = (
+                 torch.zeros(
+                     # Replay copies draft probabilities into this buffer, so its
+@@ -765,6 +766,15 @@
+                     forward_batch.sampling_info.sampling_seed[:raw_bs]
+                 )
+             self.top_ks[:raw_bs].copy_(forward_batch.sampling_info.top_ks[:raw_bs])
++        elif (
++            get_spec().speculative_rheo_m >= 0
++            and forward_batch.sampling_info is not None
++        ):
++            # Rheo tempers the draft tail with the target temperature inside the graph
++            self.temperatures[:raw_bs].copy_(
++                forward_batch.sampling_info.temperatures[:raw_bs]
++            )
++            self.top_ks[:raw_bs].copy_(forward_batch.sampling_info.top_ks[:raw_bs])
+ 
+         # TODO(ch-wan): support num_token_non_padded
+         if self.require_gathered_buffer:
+--- a/sglang/srt/speculative/eagle_utils.py
++++ b/sglang/srt/speculative/eagle_utils.py
+@@ -1097,6 +1097,13 @@
+                 "does not produce one (draft_probs missing or vocab-mismatched)."
+             )
+ 
++        rheo_round = getattr(verify_input, "rheo_round", None)
++        if rheo_round is not None and not use_rejection_sampling:
++            from sglang.srt.speculative.rheo_utils import make_rheo_sampling_fn
++
++            sampling_fn = make_rheo_sampling_fn(
++                rheo_round, get_spec().speculative_rheo_verify == "traversal"
++            )
+         coins, coins_for_final_sampling = _verify_coins(
+             sampling_info=sampling_info,
+             seq_lens=batch.seq_lens,
+--- a/sglang/srt/speculative/eagle_worker_v2.py
++++ b/sglang/srt/speculative/eagle_worker_v2.py
+@@ -1,5 +1,6 @@
+ import contextlib
+ import logging
++import os
+ import time
+ from typing import Callable, List, Optional
+ 
+@@ -60,6 +61,8 @@
+ )
+ from sglang.srt.server_args import ServerArgs
+ from sglang.srt.speculative import eagle_megakernel
++from sglang.srt.speculative.rheo_utils import rheo_pool_fused as rheo_pool_fused_fn
++from sglang.srt.speculative.rheo_utils import row_logsumexp
+ from sglang.srt.speculative.adaptive_runtime_state import (
+     AdaptiveController,
+     SpecRuntimeState,
+@@ -115,6 +118,8 @@
+     sample_draft_proposal,
+     scatter_draft_probs_to_target_vocab,
+     select_top_k_tokens,
++    select_top_w_of_c,
++    select_top_k_tokens_hedge,
+     simulated_acc_len_generator,
+     spec_stage_span,
+ )
+@@ -200,6 +205,12 @@
+         self.topk = get_spec().speculative_eagle_topk
+         if get_spec().speculative_use_rejection_sampling:
+             assert self.topk == 1, "Chain speculative sampling supports only topk=1"
++        # draft beam W = self.topk rows per step; tree branching C = self.tree_children
++        self.tree_children = get_spec().speculative_tree_children or self.topk
++        assert self.tree_children >= self.topk
++        assert self.tree_children == self.topk or self.topk > 1, "beam 1 with C > 1 unsupported"
++        if self.tree_children != self.topk:
++            logger.info(f"Draft beam {self.topk}, tree children {self.tree_children}")
+         self.speculative_num_steps = get_spec().speculative_num_steps
+         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
+         self.speculative_algorithm = SpeculativeAlgorithm.from_string(
+@@ -208,6 +219,37 @@
+ 
+         self._rebuild_topk1_chain_buffers()
+ 
++        # RheoSampling draft trees (see speculative/rheo_utils.py)
++        self.rheo_m = get_spec().speculative_rheo_m
++        self.rheo_on = self.rheo_m >= 0 and self.topk > 1
++        if self.rheo_on:
++            assert self.rheo_m <= self.tree_children - 1, "rheo needs children >= m + 1"
++            assert not get_spec().speculative_use_rejection_sampling
++            self.rheo_S = get_spec().speculative_rheo_support
++            n_steps = max(self.speculative_num_steps - 1, 1)
++            self.rheo_rows = int(os.environ.get("RHEO_MAX_ROWS", "1024"))
++            self.rheo_ids_buf = torch.zeros(
++                (n_steps, self.rheo_rows, self.rheo_S), dtype=torch.int64, device=self.device
++            )
++            self.rheo_qt_buf = torch.zeros(
++                (n_steps, self.rheo_rows, self.rheo_S), dtype=torch.float32, device=self.device
++            )
++            self.rheo_j_buf = torch.zeros(
++                (n_steps, self.rheo_rows), dtype=torch.int64, device=self.device
++            )
++            self.rheo_ones = torch.ones((self.rheo_rows,), dtype=torch.float32, device=self.device)
++            self._rheo_fi_topk = None
++            logger.info(
++                f"RheoSampling on: m={self.rheo_m} S={self.rheo_S} "
++                f"verify={get_spec().speculative_rheo_verify}"
++            )
++        # Hedged draft tree (see select_top_k_tokens_hedge): one sampled trajectory of length HEDGE_L on top of the tree
++        self.hedge_L = int(os.environ.get("HEDGE_L", "-1")) if self.rheo_on else -1
++        if self.hedge_L >= 0:
++            assert self.rheo_m == 0 and self.tree_children == self.topk, "hedge needs --speculative-rheo-m 0, beam == children"
++            assert self.hedge_L <= self.speculative_num_steps
++            logger.info(f"Hedged draft tree: chain length {self.hedge_L}")
++
+         # Use the same attention topology during draft construction and execution.
+         self.parallel_layout = resolve_draft_parallel_layout(
+             model_draft_parallel_spec(
+@@ -702,6 +744,36 @@
+ 
+     def draft(self, batch: ScheduleBatch, *, with_topology: bool = False):
+         draft_input: EagleDraftInput = batch.spec_info
++        rheo_root = None
++        if (
++            self.rheo_on
++            and draft_input.topk_p is not None
++            and draft_input.topk_p.shape[0] > 0
++            and draft_input.topk_p.shape[1] == self.rheo_S
++        ):
++            n_r = draft_input.topk_index.shape[0]
++            r_idsb = torch.empty((n_r, self.rheo_S), dtype=torch.int64, device=self.device)
++            r_qt = torch.empty((n_r, self.rheo_S), dtype=torch.float32, device=self.device)
++            r_j = torch.empty((n_r,), dtype=torch.int64, device=self.device)
++            r_p, r_i = rheo_pool_fused_fn(
++                draft_input.topk_p,
++                draft_input.topk_index,
++                self._rheo_temps(batch.sampling_info, n_r),
++                1,
++                self.tree_children,
++                self.rheo_m,
++                r_idsb,
++                r_qt,
++                r_j,
++                top_ks=(
++                    batch.sampling_info.top_ks
++                    if batch.sampling_info is not None
++                    else None
++                ),
++                hedge=0 if self.hedge_L < 0 else (1 if self.hedge_L >= 1 else 2),
++            )
++            draft_input.topk_p, draft_input.topk_index = r_p, r_i
++            rheo_root = (r_idsb, r_qt, r_j)
+         forward_batch, can_run_decode_cuda_graph, iteration_ids = prepare_for_draft(
+             draft_input,
+             self.req_to_token_pool,
+@@ -773,12 +845,45 @@
+             draft_tokens,
+             draft_probs,
+             target_worker=self.target_worker,
+-            topk=self.topk,
++            topk=self.tree_children,
+             num_steps=self.speculative_num_steps,
+             num_draft_tokens=self.speculative_num_draft_tokens,
+             tree_mask_mode=self.tree_mask_mode,
+             device=self.device,
+         )
++        if rheo_root is not None:
++            from sglang.srt.speculative.rheo_utils import RheoRound
++
++            bs = rheo_root[0].shape[0]
++            W, C = self.topk, self.tree_children
++            rows = bs * W
++            n = self.speculative_num_steps - 1
++            S = self.rheo_S
++            st_ids = self.rheo_ids_buf[:n, :rows]
++            st_qt = self.rheo_qt_buf[:n, :rows]
++            st_j = self.rheo_j_buf[:n, :rows]
++            if W != C:
++                # the verifier indexes pools by (step, request, beam < C); only beams < W are referenced
++                pi = st_ids.new_zeros((n, bs, C, S))
++                pi[:, :, :W] = st_ids.reshape(n, bs, W, S)
++                pq = st_qt.new_zeros((n, bs, C, S))
++                pq[:, :, :W] = st_qt.reshape(n, bs, W, S)
++                pj = st_j.new_full((n, bs, C), -1)
++                pj[:, :, :W] = st_j.reshape(n, bs, W)
++                st_ids, st_qt, st_j = pi, pq, pj
++            ids = torch.cat([rheo_root[0], st_ids.reshape(-1, S)])
++            if self.hot_token_id is not None:
++                # pools live in the truncated draft vocab; the verifier reads target probs at real ids
++                ids = self.hot_token_id[ids]
++            verify_input.rheo_round = RheoRound(
++                ids=ids,
++                qt=torch.cat([rheo_root[1], st_qt.reshape(-1, S)]),
++                j=torch.cat([rheo_root[2], st_j.reshape(-1)]),
++                tsi=top_scores_index.clone(),  # graph pool memory is reused by the verify graph
++                k=C,
++                m=self.rheo_m,
++                bs=bs,
++            )
+         if iteration_ids is not None:
+             # Verify and draft extend write the window the draft planned.
+             verify_input.iteration_ids = iteration_ids
+@@ -790,6 +895,58 @@
+             return verify_input, parent_list, top_scores_index
+         return verify_input
+ 
++    def _rheo_topk(self, probs):
++        if self._rheo_fi_topk is None:
++            try:
++                from flashinfer.topk import top_k as fi_top_k
++                from sglang.srt.layers.dp_attention import get_dp_tp_group
++
++                dv = os.environ.get("RHEO_DET_TOPK")  # 1 force torch.topk, 0 force flashinfer (timing only: TP-inconsistent)
++                det = dv == "1" or (dv != "0" and get_dp_tp_group().world_size > 1)
++                self._rheo_fi_topk = False if det else fi_top_k
++            except Exception:
++                self._rheo_fi_topk = False
++            print(f"[rheo] draft top-S via {'flashinfer' if self._rheo_fi_topk else 'torch.topk (deterministic)'}",
++                  flush=True)
++        if self._rheo_fi_topk and probs.is_cuda:
++            vals, ids = self._rheo_fi_topk(probs, self.rheo_S, sorted=True)
++            return vals, ids.long()
++        return torch.topk(probs, self.rheo_S, dim=-1)
++
++    def _rheo_topk_logits(self, logits):
++        vals, ids = self._rheo_topk(logits)
++        return torch.exp(vals.float() - row_logsumexp(logits).unsqueeze(1)), ids
++
++    def _rheo_temps(self, sampling_info, rows):
++        if sampling_info is None or sampling_info.temperatures is None:
++            return self.rheo_ones[:rows]
++        return sampling_info.temperatures.reshape(-1)[:rows].float()
++
++    def _rheo_step(self, logits, forward_batch, i):
++        vals, ids = self._rheo_topk_logits(logits)
++        rows = vals.shape[0]
++        assert rows <= self.rheo_rows, "raise RHEO_MAX_ROWS"
++        si = forward_batch.sampling_info
++        temps = (
++            si.temperatures
++            if si is not None and si.temperatures is not None
++            else self.rheo_ones[: rows // self.topk]
++        )
++        out_p, out_i = rheo_pool_fused_fn(
++            vals,
++            ids,
++            temps,
++            self.topk,
++            self.tree_children,
++            self.rheo_m,
++            self.rheo_ids_buf[i, :rows],
++            self.rheo_qt_buf[i, :rows],
++            self.rheo_j_buf[i, :rows],
++            top_ks=si.top_ks if si is not None else None,
++            hedge=0 if self.hedge_L < 0 else (1 if i <= self.hedge_L - 2 else 2),
++        )
++        return out_p.float(), out_i
++
+     def draft_forward(self, forward_batch: ForwardBatch):
+         # Parse args
+         spec_info: EagleDraftInput = forward_batch.spec_info
+@@ -882,9 +1039,20 @@
+                 if draft_tokens_topk1 is not None:
+                     input_ids = topk_index.flatten()
+                 else:
+-                    input_ids, hidden_states, scores, tree_info = select_top_k_tokens(
+-                        i, topk_p, topk_index, hidden_states, scores, self.topk
+-                    )
++                    if self.tree_children != self.topk:
++                        input_ids, hidden_states, scores, tree_info = select_top_w_of_c(
++                            i, topk_p, topk_index, hidden_states, scores,
++                            self.topk, self.tree_children,
++                        )
++                    elif self.hedge_L >= 0:
++                        input_ids, hidden_states, scores, tree_info = select_top_k_tokens_hedge(
++                            i, topk_p, topk_index, hidden_states, scores, self.topk,
++                            i <= self.hedge_L - 1,
++                        )
++                    else:
++                        input_ids, hidden_states, scores, tree_info = select_top_k_tokens(
++                            i, topk_p, topk_index, hidden_states, scores, self.topk
++                        )
+                     score_list.append(tree_info[0])
+                     token_list.append(tree_info[1])
+                     parents_list.append(tree_info[2])
+@@ -952,13 +1120,18 @@
+                         )
+                         topk_p = torch.ones_like(topk_index, dtype=torch.float32)
+                         forward_batch.positions.add_(1)
++                elif self.rheo_on:
++                    topk_p, topk_index = self._rheo_step(
++                        logits_output.next_token_logits, forward_batch, i
++                    )
++                    forward_batch.positions.add_(1)
+                 else:
+                     probs = renorm_draft_probs(
+                         logits_output.next_token_logits,
+                         forward_batch.sampling_info,
+                         needs_draft_probs,
+                     )
+-                    topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
++                    topk_p, topk_index = fast_topk(probs, self.tree_children, dim=-1)
+                     forward_batch.positions.add_(1)
+                 if self.draft_runner.model_config.model_is_mrope and mrope is None:
+                     forward_batch.mrope_positions.add_(1)
+@@ -1171,7 +1344,7 @@
+ 
+         # Assemble the next-iter draft spec_info from the extend output.
+         use_rejection_sampling = get_spec().speculative_use_rejection_sampling
+-        probs = renorm_draft_probs(
++        probs = None if self.rheo_on else renorm_draft_probs(
+             logits_output.next_token_logits,
+             batch.sampling_info,
+             use_rejection_sampling,
+@@ -1183,8 +1356,10 @@
+                 sampling_seed=batch.sampling_info.sampling_seed,
+                 positions=batch.seq_lens,
+             )
++        elif self.rheo_on:
++            topk_p, topk_index = self._rheo_topk_logits(logits_output.next_token_logits)
+         else:
+-            topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
++            topk_p, topk_index = fast_topk(probs, self.tree_children, dim=-1)
+         return EagleDraftInput(
+             topk_p=topk_p,
+             topk_index=topk_index,
+@@ -1367,13 +1542,17 @@
+                     draft_logits_output.next_token_logits, dim=-1, keepdim=True
+                 )
+                 ret_topk_p = torch.ones_like(ret_topk_index, dtype=torch.float32)
++            elif self.rheo_on:
++                ret_topk_p, ret_topk_index = self._rheo_topk_logits(
++                    draft_logits_output.next_token_logits
++                )
+             else:
+                 probs = renorm_draft_probs(
+                     draft_logits_output.next_token_logits,
+                     batch.sampling_info,
+                     get_spec().speculative_use_rejection_sampling,
+                 )
+-                ret_topk_p, ret_topk_index = fast_topk(probs, self.topk, dim=-1)
++                ret_topk_p, ret_topk_index = fast_topk(probs, self.tree_children, dim=-1)
+             return None, ret_topk_p, ret_topk_index
+ 
+         ret_draft_probs, ret_topk_p, ret_topk_index = self.draft_runtime.extend_tokens(
+--- /dev/null
++++ b/sglang/srt/speculative/rheo_utils.py
+@@ -0,0 +1,806 @@
++"""RheoSampling draft trees + lossless tree verification for EAGLE/MTP sampling decode.
++
++Draft side (every tree node, m fixed head tokens):
++  children = [top-1..top-m of q, Y ~ q_T, fills], q_T = tempered draft tail over the draft top-S without the head
++  (q_T(x) ∝ q(x)^(1/T)), fills = best tail tokens other than Y. Y's tree score is the Y-independent proxy
++  min(q(x_m), 1 - sum_{i<m} q(x_i)), so whether Y survives the dynamic-tree pruning never depends on its value.
++  `rheo_pool` is CUDA-graph capturable (RNG through exponential_ on the default generator).
++
++Verify side (`rheo_verify`, one CUDA block per request):
++  token:     per node, test the sampled child Y with min(1, R(Y)/q_T(Y)) then the fixed children as point masses
++             against the running residual R (recursive rejection sampling); descend on the first acceptance.
++  traversal: generalized traversal verification over the same mixed tree (sequence-level, bottom-up). Child weight
++             w_c = min(w R(c)/Q(c), 1) with Q = q_T for Y and Q = delta for a fixed child; after a child's subtree is
++             rejected the parent's residual becomes S = relu(w R - Q), R = S/|S|, w = |S|/(|S| + 1 - w).
++  Pruned Y is skipped (pruning is Y-independent). Residual per node is kept as c * p outside the node's pool M
++  (draft top-S) plus explicit values on M.
++"""
++
++from __future__ import annotations
++
++import os
++from typing import Optional
++
++import torch
++
++_EXT = None
++
++
++def rheo_pool(vals: torch.Tensor, ids: torch.Tensor, k: int, m: int, temps: torch.Tensor):
++    """vals/ids: (R, S) draft top-S (descending). temps: (R,) target temperatures.
++
++    Returns out_p (R, k) tree scores, out_i (R, k) child tokens, qt (R, S) tempered tail law on pool positions
++    (0 on the head), j (R,) tail index of the sampled Y.
++    """
++    vals = vals.float()
++    tail_log = vals[:, m:].clamp_min(1e-30).log() / temps.float().clamp_min(1e-5).unsqueeze(1)
++    q_tail = torch.softmax(tail_log, dim=-1)
++    e = torch.empty_like(q_tail).exponential_()
++    j = (q_tail / e).argmax(dim=-1)
++    tail_ids = ids[:, m:]
++    y = tail_ids.gather(1, j.unsqueeze(1))
++    nf = k - m - 1
++    ar = torch.arange(nf, device=vals.device).unsqueeze(0)
++    kf = ar + (ar >= j.unsqueeze(1)).to(ar.dtype)
++    fill_i = tail_ids.gather(1, kf)
++    fill_p = vals[:, m:].gather(1, kf)
++    if m > 0:
++        prox = torch.minimum(vals[:, m - 1], 1.0 - vals[:, :m].sum(1))
++    else:
++        prox = vals[:, 0] * (1 + 1e-6)
++    out_p = torch.cat([vals[:, :m], prox.unsqueeze(1), fill_p], dim=1)
++    out_i = torch.cat([ids[:, :m], y, fill_i], dim=1)
++    qt = torch.cat([torch.zeros_like(vals[:, :m]), q_tail], dim=1)
++    return out_p, out_i, qt, j
++
++
++class RheoRound:
++    """Pools of one draft round. Rows: [root (bs)] + [step s>=1: (bs*K) rows each]."""
++
++    __slots__ = ("ids", "qt", "j", "tsi", "k", "m", "bs")
++
++    def __init__(self, ids, qt, j, tsi, k, m, bs):
++        self.ids, self.qt, self.j, self.tsi, self.k, self.m, self.bs = ids, qt, j, tsi, k, m, bs
++
++
++_CUDA_SRC = r"""
++#include <torch/extension.h>
++#include <cuda_runtime.h>
++#include <c10/cuda/CUDAStream.h>
++
++// v2: one fused kernel per verify. Tree metadata (slot/step/beam -> pool row, sampled-slot position), the
++// gathers of the target probs on each node's pool, the coins, and the bonus draw outside the pool are all done
++// in-kernel (counter-based RNG), so the verify adds a single launch on top of the stock target softmax.
++
++#define DMAX 16
++#define SMAX 256
++#define NMAX 64
++#define HS 512
++#define NT 256
++#define ACT_PUSH 1
++#define ACT_UPD 2
++#define ACT_POP 3
++#define ACT_FIN 4
++
++__device__ __forceinline__ unsigned long long mix64(unsigned long long z) {
++  z += 0x9e3779b97f4a7c15ULL;
++  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
++  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
++  return z ^ (z >> 31);
++}
++__device__ __forceinline__ float u01(unsigned long long seed, unsigned long long a, unsigned long long b) {
++  unsigned long long z = mix64(seed ^ mix64(a * 0x100000001b3ULL + b));
++  return ((float)(z >> 41) + 0.5f) * (1.0f / 8388608.0f);  // (0, 1): max 1 - 2^-24, exact in fp32
++}
++
++// Exp(1) for Gumbel-max keys p / E: accurate logf (__logf is ~0 or positive near 1) and E > 0 strictly.
++__device__ __forceinline__ float exp1(float u) { return fmaxf(-logf(u), 1e-30f); }
++
++__device__ __forceinline__ float block_sum(float v, float* red) {
++  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
++  int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
++  __syncthreads();
++  if (lane == 0) red[wid] = v;
++  __syncthreads();
++  float s = 0.f;
++  for (int i = 0; i < (int)(blockDim.x >> 5); ++i) s += red[i];
++  __syncthreads();
++  return s;
++}
++
++__global__ void __launch_bounds__(NT) rheo_verify_v2_kernel(
++    const int64_t* __restrict__ tsi, const int64_t* __restrict__ pool_ids, const float* __restrict__ pool_qt,
++    const int64_t* __restrict__ pool_j, const int64_t* __restrict__ cand, const int64_t* __restrict__ ridx,
++    const int64_t* __restrict__ nxt, const int64_t* __restrict__ sib, const float* __restrict__ tp,
++    const int64_t* __restrict__ seedp, int32_t* __restrict__ predicts, int32_t* __restrict__ accept_index,
++    int32_t* __restrict__ accept_num, int32_t* __restrict__ fin_info, unsigned long long* __restrict__ best64,
++    int N, int S, int D, int K, int m, int bs, int64_t V, int gtv) {
++  const int b = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
++  __shared__ float r[DMAX][SMAX];
++  __shared__ float red[32];
++  __shared__ float s_key[32];
++  __shared__ int s_tok[32];
++  __shared__ int s_isy[NMAX], s_cpos[NMAX], s_prow[NMAX], s_npool[NMAX];
++  __shared__ int s_node[DMAX], s_iter[DMAX], s_pass[DMAX];
++  __shared__ float s_w[DMAX], s_c[DMAX], s_outm[DMAX];
++  __shared__ int s_d, s_act, s_ch, s_coin, s_done, s_out, s_tok_fin;
++  __shared__ float s_wc;
++  __shared__ int htab[HS];
++  const unsigned long long seed = (unsigned long long)seedp[0];
++  const int64_t base = (int64_t)b * N;
++  const int64_t* nx = nxt + base;
++  const int64_t* sb = sib + base;
++  const int64_t* ri = ridx + base;
++  const int64_t* cd = cand + base;
++  const int KK = K * K;
++
++  // ---- tree metadata
++  for (int p = tid; p < N; p += nt) {
++    if (p == 0) { s_isy[0] = 0; s_cpos[0] = 0; s_prow[0] = -1; continue; }
++    const int64_t f = tsi[(int64_t)b * (N - 1) + p - 1];
++    const int slot = (int)(f % K);
++    int prow;
++    if (f < K) prow = b;
++    else {
++      const int64_t g = f - K;
++      const int step = 1 + (int)(g / KK), beam = (int)((g % KK) / K);
++      prow = bs + (step - 1) * bs * K + b * K + beam;
++    }
++    const int jv = (int)pool_j[prow];
++    const int kf = slot - m - 1;
++    s_isy[p] = slot == m && jv >= 0;
++    s_cpos[p] = jv < 0 ? slot : (slot < m ? slot : (slot == m ? m + jv : m + kf + (kf >= jv ? 1 : 0)));
++    s_prow[p] = prow;
++  }
++  __syncthreads();
++  for (int v = tid; v < N; v += nt) {
++    const int fc = (int)nx[v];
++    s_npool[v] = fc >= 0 ? s_prow[fc] : -1;
++  }
++  if (tid == 0) {
++    s_d = 0; s_node[0] = 0; s_w[0] = 1.f; s_c[0] = 1.f; s_iter[0] = (int)nx[0]; s_pass[0] = 0;
++    s_coin = 0; s_done = 0;
++  }
++  __syncthreads();
++
++  // load node v into level d: r = p_v on its pool, outside mass = 1 - sum
++  auto load_node = [&](int d, int v) {
++    const int pr = s_npool[v];
++    const float* row = tp + (base + v) * V;
++    float part = 0.f;
++    for (int t = tid; t < S; t += nt) {
++      float x = pr >= 0 ? row[pool_ids[(int64_t)pr * S + t]] : 0.f;
++      r[d][t] = x;
++      part += x;
++    }
++    const float s = block_sum(part, red);
++    if (tid == 0) s_outm[d] = pr >= 0 ? fmaxf(1.f - s, 0.f) : 1.f;
++  };
++  auto coin = [&](int b_) -> float {
++    float u = u01(seed, (unsigned long long)b_, 0x7fffffffULL + (unsigned long long)s_coin);
++    s_coin++;
++    return u;
++  };
++
++  load_node(0, 0);
++  __syncthreads();
++  const int max_it = 4 * N + 8;
++  for (int it = 0; it < max_it; ++it) {
++    if (s_done) break;
++    if (tid == 0) {
++      int d = s_d, v = s_node[d], ch = -1;
++      if (d < D - 1 && d < DMAX - 1) {
++        int iter = s_iter[d], pass = s_pass[d];
++        while (true) {
++          while (iter != -1 && (pass == 0 ? (s_isy[iter] == 0) : (s_isy[iter] != 0))) iter = (int)sb[iter];
++          if (iter != -1 || pass == 1) break;
++          pass = 1; iter = (int)nx[v];
++        }
++        if (iter != -1) { ch = iter; s_iter[d] = (int)sb[iter]; s_pass[d] = pass; }
++        else { s_iter[d] = -1; s_pass[d] = 1; }
++      }
++      if (ch >= 0) {
++        const int i = s_cpos[ch];
++        const float R = r[d][i];
++        const float Q = s_isy[ch] ? pool_qt[(int64_t)s_npool[v] * S + i] : 1.f;
++        const float wc = Q > 0.f ? fminf(s_w[d] * R / Q, 1.f) : 0.f;
++        s_ch = ch;
++        if (gtv) { s_act = ACT_PUSH; s_wc = wc; }
++        else {
++          const float u = coin(b);
++          if (u < wc) { s_act = ACT_PUSH; s_wc = 1.f; } else { s_act = ACT_UPD; }
++        }
++      } else {
++        const float u = coin(b);
++        s_act = (u < s_w[d] || d == 0) ? ACT_FIN : ACT_POP;
++      }
++    }
++    __syncthreads();
++    const int act = s_act, d = s_d;
++    if (act == ACT_PUSH) {
++      const int ch = s_ch;
++      load_node(d + 1, ch);
++      if (tid == 0) {
++        s_d = d + 1; s_node[d + 1] = ch; s_w[d + 1] = s_wc; s_c[d + 1] = 1.f;
++        s_iter[d + 1] = (int)nx[ch]; s_pass[d + 1] = 0;
++      }
++    } else if (act == ACT_UPD || act == ACT_POP) {
++      const int L = act == ACT_POP ? d - 1 : d;
++      const int ch = act == ACT_POP ? s_node[d] : s_ch;
++      const int v = s_node[L];
++      const float w = s_w[L], c = s_c[L];
++      const int y = s_isy[ch], i = s_cpos[ch];
++      const float* qv = pool_qt + (int64_t)s_npool[v] * S;
++      float part = 0.f;
++      for (int t = tid; t < S; t += nt) {
++        float x = w * r[L][t];
++        if (y) x = fmaxf(x - qv[t], 0.f); else if (t == i) x = 0.f;
++        part += x;
++      }
++      const float s = block_sum(part, red) + w * c * s_outm[L];
++      if (s > 1e-30f) {
++        const float inv = 1.f / s;
++        for (int t = tid; t < S; t += nt) {
++          float x = w * r[L][t];
++          if (y) x = fmaxf(x - qv[t], 0.f); else if (t == i) x = 0.f;
++          r[L][t] = x * inv;
++        }
++        if (tid == 0) { s_c[L] = w * c * inv; s_w[L] = s / (s + 1.f - w); s_d = L; }
++      } else if (tid == 0) {
++        s_w[L] = 0.f; s_iter[L] = -1; s_pass[L] = 1; s_d = L;
++      }
++    } else if (act == ACT_FIN) {
++      const int v = s_node[d];
++      const int pr = s_npool[v];
++      if (tid == 0) {
++        const float A = fmaxf(s_c[d] * s_outm[d], 0.f);
++        float tot = A;
++        for (int t = 0; t < S; ++t) tot += r[d][t];
++        float u = coin(b) * tot;
++        s_out = 1;
++        if (!(u < A)) {
++          u -= A;
++          float acc = 0.f; int last = -1, pick = -1;
++          for (int t = 0; t < S; ++t) {
++            const float x = r[d][t];
++            if (x > 0.f) { last = t; acc += x; if (u < acc) { pick = t; break; } }
++          }
++          if (pick < 0) pick = last;
++          if (pick >= 0) { s_out = 0; s_tok_fin = (int)pool_ids[(int64_t)pr * S + pick]; }
++        }
++      }
++      __syncthreads();
++      if (tid == 0) {
++        // fin_info[b] = (node v, pool row, predicts slot) when the bonus must come from outside the pool
++        fin_info[b * 3 + 0] = s_out ? v : -1;
++        fin_info[b * 3 + 1] = pr;
++        fin_info[b * 3 + 2] = (int)ri[s_node[d]];
++        best64[b] = 0ULL;
++        if (s_out) s_tok_fin = (int)cd[0];  // placeholder, overwritten by rheo_outside_finish
++      }
++      if (tid == 0) {
++        for (int j = 0; j <= d; ++j) accept_index[(int64_t)b * D + j] = (int)ri[s_node[j]];
++        for (int j = 0; j < d; ++j) predicts[ri[s_node[j]]] = (int)cd[s_node[j + 1]];
++        predicts[ri[s_node[d]]] = s_tok_fin;
++        accept_num[b] = d;
++        s_done = 1;
++      }
++    }
++    __syncthreads();
++  }
++  if (tid == 0 && !s_done) {  // unreachable safety net
++    accept_index[(int64_t)b * D] = (int)ri[0];
++    predicts[ri[0]] = (int)cd[0];
++    accept_num[b] = 0;
++    fin_info[b * 3 + 0] = -1;
++  }
++}
++
++// Gumbel-max (argmax p/E) over the vocab outside the final node's pool, split over many blocks.
++#define CHUNK 4096
++__global__ void __launch_bounds__(NT) rheo_outside_kernel(
++    const int64_t* __restrict__ pool_ids, const float* __restrict__ tp, const int64_t* __restrict__ seedp,
++    const int32_t* __restrict__ fin_info, unsigned long long* __restrict__ best64, int N, int S, int64_t V) {
++  const int64_t nchunk = (V + CHUNK - 1) / CHUNK;
++  const int b = (int)(blockIdx.x / nchunk), tid = threadIdx.x;
++  const int64_t chunk = blockIdx.x % nchunk;
++  const int v = fin_info[b * 3 + 0];
++  if (v < 0) return;
++  const int pr = fin_info[b * 3 + 1];
++  __shared__ int htab[HS];
++  __shared__ unsigned long long s_best[NT / 32];
++  for (int h = tid; h < HS; h += NT) htab[h] = -1;
++  __syncthreads();
++  if (pr >= 0) {
++    for (int t = tid; t < S; t += NT) {
++      const int id = (int)pool_ids[(int64_t)pr * S + t];
++      unsigned int h = ((unsigned int)id * 2654435761u) & (HS - 1);
++      while (atomicCAS(&htab[h], -1, id) != -1) h = (h + 1) & (HS - 1);
++    }
++  }
++  __syncthreads();
++  const unsigned long long seed = (unsigned long long)seedp[0];
++  const unsigned long long ka = ((unsigned long long)b << 8) | (unsigned long long)v;
++  const float* row = tp + ((int64_t)b * N + v) * V;
++  const int64_t x0 = chunk * CHUNK;
++  const int64_t x1 = min(x0 + CHUNK, V);
++  unsigned long long best = 0ULL;
++  for (int64_t x = x0 + tid; x < x1; x += NT) {
++    const float p = row[x];
++    if (!(p > 0.f)) continue;
++    if (pr >= 0) {
++      unsigned int h = ((unsigned int)x * 2654435761u) & (HS - 1);
++      bool inM = false;
++      while (true) {
++        const int e = htab[h];
++        if (e == (int)x) { inM = true; break; }
++        if (e == -1) break;
++        h = (h + 1) & (HS - 1);
++      }
++      if (inM) continue;
++    }
++    const float key = p / exp1(u01(seed, ka, (unsigned long long)x));
++    const unsigned long long pk = ((unsigned long long)__float_as_uint(key) << 32) | (unsigned long long)(unsigned int)x;
++    best = pk > best ? pk : best;
++  }
++  for (int o = 16; o > 0; o >>= 1) {
++    const unsigned long long ob = __shfl_xor_sync(0xffffffff, best, o);
++    best = ob > best ? ob : best;
++  }
++  if ((tid & 31) == 0) s_best[tid >> 5] = best;
++  __syncthreads();
++  if (tid == 0) {
++    unsigned long long bb = 0ULL;
++    for (int w = 0; w < NT / 32; ++w) bb = s_best[w] > bb ? s_best[w] : bb;
++    if (bb) atomicMax(best64 + b, bb);
++  }
++}
++
++__global__ void rheo_outside_finish(const int32_t* __restrict__ fin_info, const unsigned long long* __restrict__ best64,
++                                    int32_t* __restrict__ predicts, int bs) {
++  const int b = blockIdx.x * blockDim.x + threadIdx.x;
++  if (b >= bs || fin_info[b * 3 + 0] < 0) return;
++  const unsigned long long bb = best64[b];
++  if (bb) predicts[fin_info[b * 3 + 2]] = (int)(bb & 0xffffffffULL);
++}
++
++// Fused Rheo pool (graph-capturable): one block per draft row over its top-S. Writes the tree scores/tokens, the
++// tempered tail law qt (0 on the head), the sampled tail index j and the pool ids into the round buffers.
++// RNG: counter-based on (*ctr, row, t); the caller bumps *ctr after each launch (ctr.add_(1) is capturable).
++__global__ void __launch_bounds__(128) rheo_pool_kernel(
++    const float* __restrict__ vals, const int64_t* __restrict__ ids, const float* __restrict__ temps, int rep,
++    const int64_t* __restrict__ ctr, float* __restrict__ out_p, int64_t* __restrict__ out_i,
++    int64_t* __restrict__ ids_buf, float* __restrict__ qt_buf, int64_t* __restrict__ j_buf, int S, int K, int m,
++    float adapt_c, int hedge) {
++  const int row = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
++  __shared__ float red[32];
++  __shared__ unsigned long long s_best[4];
++  __shared__ float s_max, s_sum;
++  __shared__ int s_j;
++  const float* v = vals + (int64_t)row * S;
++  const int64_t* id = ids + (int64_t)row * S;
++  const float invT = 1.f / fmaxf(temps[row / rep], 1e-5f);
++  const unsigned long long seed = mix64((unsigned long long)ctr[0] ^ 0x5bd1e995ULL);
++  // pass 1: max of tempered log-probs over the tail
++  float mx = -INFINITY;
++  for (int t = m + tid; t < S; t += nt) mx = fmaxf(mx, __logf(fmaxf(v[t], 1e-30f)) * invT);
++  for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));
++  if ((tid & 31) == 0) red[tid >> 5] = mx;
++  __syncthreads();
++  if (tid == 0) { float a = -INFINITY; for (int w = 0; w < (nt >> 5); ++w) a = fmaxf(a, red[w]); s_max = a; }
++  __syncthreads();
++  const float M = s_max;
++  float part = 0.f;
++  for (int t = m + tid; t < S; t += nt) part += __expf(__logf(fmaxf(v[t], 1e-30f)) * invT - M);
++  const float tot = block_sum(part, red);
++  // pass 2: qt, Gumbel-max sample of the tail index, copy ids
++  unsigned long long best = 0ULL;
++  for (int t = tid; t < S; t += nt) {
++    ids_buf[(int64_t)row * S + t] = id[t];
++    if (t < m) { qt_buf[(int64_t)row * S + t] = 0.f; continue; }
++    const float q = __expf(__logf(fmaxf(v[t], 1e-30f)) * invT - M) / tot;
++    qt_buf[(int64_t)row * S + t] = q;
++    if (q > 0.f) {
++      const float key = q / exp1(u01(seed, (unsigned long long)row, (unsigned long long)t));
++      const unsigned long long pk = ((unsigned long long)__float_as_uint(key) << 32) | (unsigned long long)(t - m);
++      best = pk > best ? pk : best;
++    }
++  }
++  for (int o = 16; o > 0; o >>= 1) {
++    const unsigned long long ob = __shfl_xor_sync(0xffffffff, best, o);
++    best = ob > best ? ob : best;
++  }
++  if ((tid & 31) == 0) s_best[tid >> 5] = best;
++  __syncthreads();
++  // adaptive gate (draft-only, Y-independent): no sampled slot when the tempered draft mass beyond the top-K is
++  // below adapt_c times the K-th token's -> plain top-K children (j = -1).
++  bool noy = false;
++  if (adapt_c > 0.f && K <= S) {
++    const float lk = __logf(fmaxf(v[K - 1], 1e-30f));
++    float pt = 0.f;
++    for (int t = K + tid; t < S; t += nt) pt += __expf((__logf(fmaxf(v[t], 1e-30f)) - lk) * invT);
++    noy = block_sum(pt, red) < adapt_c;
++  }
++  if (tid == 0) {
++    unsigned long long bb = 0ULL;
++    for (int w = 0; w < (nt >> 5); ++w) bb = s_best[w] > bb ? s_best[w] : bb;
++    const int j = (int)(bb & 0xffffffffULL);
++    float* op0 = out_p + (int64_t)row * K;
++    int64_t* oi0 = out_i + (int64_t)row * K;
++    if (noy || hedge == 2 || (hedge == 1 && (row % rep) != 0)) {
++      j_buf[row] = -1;
++      for (int t = 0; t < K; ++t) { op0[t] = v[t]; oi0[t] = id[t]; }
++      return;
++    }
++    j_buf[row] = j;
++    float* op = out_p + (int64_t)row * K;
++    int64_t* oi = out_i + (int64_t)row * K;
++    float head = 0.f;
++    for (int t = 0; t < m; ++t) { op[t] = v[t]; oi[t] = id[t]; head += v[t]; }
++    op[m] = m > 0 ? fminf(v[m - 1], 1.f - head) : (hedge ? v[j] : v[0] * (1.f + 1e-6f));
++    oi[m] = id[m + j];
++    for (int k = 0; k < K - m - 1; ++k) {
++      const int kf = k + (k >= j ? 1 : 0);
++      op[m + 1 + k] = v[m + kf];
++      oi[m + 1 + k] = id[m + kf];
++    }
++  }
++}
++
++void rheo_pool_fused(torch::Tensor vals, torch::Tensor ids, torch::Tensor temps, int64_t rep, torch::Tensor ctr,
++                     torch::Tensor out_p, torch::Tensor out_i, torch::Tensor ids_buf, torch::Tensor qt_buf,
++                     torch::Tensor j_buf, int64_t K, int64_t m, double adapt_c, int64_t hedge) {
++  const int R = vals.size(0), S = vals.size(1);
++  if (R == 0) return;
++  auto stream = c10::cuda::getCurrentCUDAStream();
++  rheo_pool_kernel<<<R, 128, 0, stream>>>(vals.data_ptr<float>(), ids.data_ptr<int64_t>(), temps.data_ptr<float>(),
++      (int)rep, ctr.data_ptr<int64_t>(), out_p.data_ptr<float>(), out_i.data_ptr<int64_t>(),
++      ids_buf.data_ptr<int64_t>(), qt_buf.data_ptr<float>(), j_buf.data_ptr<int64_t>(), S, (int)K, (int)m,
++      (float)adapt_c, (int)hedge);
++}
++
++void rheo_verify_v2(torch::Tensor tsi, torch::Tensor pool_ids, torch::Tensor pool_qt, torch::Tensor pool_j,
++                    torch::Tensor cand, torch::Tensor ridx, torch::Tensor nxt, torch::Tensor sib, torch::Tensor tp,
++                    torch::Tensor seed, torch::Tensor predicts, torch::Tensor accept_index, torch::Tensor accept_num,
++                    int64_t K, int64_t m, int64_t gtv) {
++  const int bs = cand.size(0), N = cand.size(1), S = pool_ids.size(1), D = accept_index.size(1);
++  const int64_t V = tp.size(2);
++  TORCH_CHECK(S <= SMAX && D <= DMAX && N <= NMAX && 2 * S <= HS, "rheo_verify_v2: shape too large");
++  if (bs == 0) return;
++  auto stream = c10::cuda::getCurrentCUDAStream();
++  auto fin = torch::empty({bs * 3}, cand.options().dtype(torch::kInt32));
++  auto best = torch::empty({bs}, cand.options().dtype(torch::kInt64));
++  unsigned long long* best_p = reinterpret_cast<unsigned long long*>(best.data_ptr<int64_t>());
++  rheo_verify_v2_kernel<<<bs, NT, 0, stream>>>(
++      tsi.data_ptr<int64_t>(), pool_ids.data_ptr<int64_t>(), pool_qt.data_ptr<float>(), pool_j.data_ptr<int64_t>(),
++      cand.data_ptr<int64_t>(), ridx.data_ptr<int64_t>(), nxt.data_ptr<int64_t>(), sib.data_ptr<int64_t>(),
++      tp.data_ptr<float>(), seed.data_ptr<int64_t>(), predicts.data_ptr<int32_t>(), accept_index.data_ptr<int32_t>(),
++      accept_num.data_ptr<int32_t>(), fin.data_ptr<int32_t>(), best_p, N, S, D, (int)K, (int)m, bs, V, (int)gtv);
++  const unsigned grid2 = (unsigned)(((V + CHUNK - 1) / CHUNK) * bs);
++  rheo_outside_kernel<<<grid2, NT, 0, stream>>>(pool_ids.data_ptr<int64_t>(), tp.data_ptr<float>(),
++      seed.data_ptr<int64_t>(), fin.data_ptr<int32_t>(), best_p, N, S, V);
++  rheo_outside_finish<<<(bs + 127) / 128, 128, 0, stream>>>(fin.data_ptr<int32_t>(), best_p,
++      predicts.data_ptr<int32_t>(), bs);
++}
++"""
++
++_CPP_SRC = r"""
++#include <torch/extension.h>
++void rheo_verify_v2(torch::Tensor tsi, torch::Tensor pool_ids, torch::Tensor pool_qt, torch::Tensor pool_j,
++                    torch::Tensor cand, torch::Tensor ridx, torch::Tensor nxt, torch::Tensor sib, torch::Tensor tp,
++                    torch::Tensor seed, torch::Tensor predicts, torch::Tensor accept_index, torch::Tensor accept_num,
++                    int64_t K, int64_t m, int64_t gtv);
++void rheo_pool_fused(torch::Tensor vals, torch::Tensor ids, torch::Tensor temps, int64_t rep, torch::Tensor ctr,
++                     torch::Tensor out_p, torch::Tensor out_i, torch::Tensor ids_buf, torch::Tensor qt_buf,
++                     torch::Tensor j_buf, int64_t K, int64_t m, double adapt_c, int64_t hedge);
++"""
++
++
++def _ext():
++    global _EXT
++    if _EXT is None:
++        if "CUDA_HOME" not in os.environ:
++            import nvidia
++
++            for p in nvidia.__path__:
++                cand = os.path.join(p, "cu13")
++                if os.path.exists(os.path.join(cand, "bin", "nvcc")):
++                    os.environ["CUDA_HOME"] = cand
++                    break
++        from torch.utils.cpp_extension import load_inline
++
++        build = os.environ.get("RHEO_EXT_DIR", "/home/lrz/AI_infra/spec_research/hedge_ext_build_v1")
++        os.makedirs(build, exist_ok=True)
++        cuda_home = os.environ.get("CUDA_HOME", "")
++        ldflags = []
++        for sub in ("lib", "lib64"):
++            if os.path.isdir(os.path.join(cuda_home, sub)):
++                ldflags.append(f"-L{os.path.join(cuda_home, sub)}")
++        _EXT = load_inline(
++            name="hedge_verify_ext_v1",
++            cpp_sources=_CPP_SRC,
++            cuda_sources=_CUDA_SRC,
++            functions=["rheo_verify_v2", "rheo_pool_fused"],
++            build_directory=build,
++            extra_cuda_cflags=["-O3"],
++            extra_ldflags=ldflags,
++            verbose=False,
++        )
++    return _EXT
++
++
++_CTR = {}
++_VSEED = {}
++_YTOPK = os.environ.get("RHEO_YTOPK") == "1"
++
++
++def _base_seed(salt):
++    """Same on every rank of one attention-TP group (sglang calls torch.manual_seed(server_args.random_seed) on each
++    rank); attention-DP ranks serve different requests, so their streams are salted apart."""
++    from sglang.srt.layers.dp_attention import is_dp_attention_enabled
++
++    dp_rank = 0
++    if is_dp_attention_enabled():
++        from sglang.srt.runtime_context import get_parallel
++
++        dp_rank = int(get_parallel().attn_dp_rank or 0)
++    x = (torch.initial_seed() * 0x9E3779B97F4A7C15 + salt + (dp_rank << 40)) & ((1 << 62) - 1)
++    return x
++
++
++def rheo_pool_fused(vals, ids, temps, rep, k, m, ids_buf, qt_buf, j_buf, top_ks=None, hedge=0):
++    """Fused, graph-capturable Rheo pool. vals/ids (R, S) draft top-S; temps (R // rep,) per-request temperature.
++    Writes ids_buf/qt_buf (R, S) and j_buf (R,); returns tree scores (R, k) and child tokens (R, k)."""
++    dev = vals.device
++    ctr = _CTR.get(dev)
++    if ctr is None:
++        ctr = _CTR[dev] = torch.full((1,), _base_seed(1), device=dev, dtype=torch.int64)
++    R = vals.shape[0]
++    out_p = torch.empty((R, k), dtype=torch.float32, device=dev)
++    out_i = torch.empty((R, k), dtype=torch.int64, device=dev)
++    t = temps.reshape(-1)
++    t = t if t.dtype == torch.float32 else t.float()
++    vals = vals.float()
++    if top_ks is not None and _YTOPK:
++        # Y only from the draft top-k(request); greedy rows (top_k <= 1) and TOP_K_ALL keep the full top-S.
++        S = vals.shape[1]
++        kk = top_ks.reshape(-1)[: R // rep].to(torch.int64)
++        kk = torch.where(kk <= 1, torch.full_like(kk, S), kk).repeat_interleave(rep)
++        vals = vals * (torch.arange(S, device=dev).unsqueeze(0) < kk.unsqueeze(1))
++    _ext().rheo_pool_fused(vals.float().contiguous(), _i64(ids), t.contiguous(), rep, ctr, out_p, out_i,
++                           ids_buf, qt_buf, j_buf, k, m, float(os.environ.get("RHEO_ADAPT", "0")), int(hedge))
++    ctr.add_(1)
++    return out_p, out_i
++
++
++def _i64(t):
++    t = t if t.dtype == torch.int64 else t.long()
++    return t if t.is_contiguous() else t.contiguous()
++
++
++def rheo_verify(
++    predicts: torch.Tensor,
++    accept_index: torch.Tensor,
++    accept_token_num: torch.Tensor,
++    candidates: torch.Tensor,
++    retrieve_index: torch.Tensor,
++    retrieve_next_token: torch.Tensor,
++    retrieve_next_sibling: torch.Tensor,
++    target_probs: torch.Tensor,
++    rnd: RheoRound,
++    traversal: bool,
++):
++    """target_probs: (bs, N, V). Writes predicts (bs*N,), accept_index (bs, D), accept_token_num (bs,)."""
++    tp = target_probs if target_probs.dtype == torch.float32 else target_probs.float()
++    tp = tp if tp.is_contiguous() else tp.contiguous()
++    seed = _VSEED.get(tp.device)
++    if seed is None:
++        seed = _VSEED[tp.device] = torch.full((1,), _base_seed(2), device=tp.device, dtype=torch.int64)
++    seed.add_(1)  # stream-ordered: the kernel below reads the incremented value on every rank
++    _ext().rheo_verify_v2(
++        _i64(rnd.tsi[: candidates.shape[0]]), _i64(rnd.ids), rnd.qt.float().contiguous(), _i64(rnd.j),
++        _i64(candidates), _i64(retrieve_index), _i64(retrieve_next_token), _i64(retrieve_next_sibling), tp, seed,
++        predicts, accept_index, accept_token_num, rnd.k, rnd.m, 1 if traversal else 0,
++    )
++
++
++_CALLS = [0]
++
++
++def make_rheo_sampling_fn(rnd: RheoRound, traversal: bool):
++    """Drop-in for sgl_kernel.tree_speculative_sampling_target_only (same kwargs; coins are drawn internally)."""
++
++    def fn(predicts, accept_index, accept_token_num, candidates, retrive_index, retrive_next_token,
++           retrive_next_sibling, target_probs, **_):
++        rheo_verify(predicts, accept_index, accept_token_num, candidates, retrive_index, retrive_next_token,
++                    retrive_next_sibling, target_probs, rnd, traversal)
++        _CALLS[0] += 1
++        if _CALLS[0] == 1:
++            print(f"[rheo] verify kernel in use (traversal={traversal}, m={rnd.m}, S={rnd.ids.shape[1]})", flush=True)
++        if os.environ.get("RHEO_TP_CHECK") == "1":
++            _tp_check(candidates, predicts, accept_token_num, accept_index, target_probs)
++        if os.environ.get("RHEO_STATS") == "1":
++            set_parents(retrive_next_token, retrive_next_sibling)
++            _stats(rnd, candidates, accept_index, accept_token_num, target_probs)
++
++    return fn
++
++
++_TPC = [0, 0, 0]  # rounds, rounds with any draft-token mismatch across TP ranks, mismatched requests
++
++
++def _tp_check(candidates, predicts=None, accept_num=None, accept_index=None, target_probs=None):
++    """Draft trees, target probs and verify outputs must be identical on every TP rank; count disagreements."""
++    from sglang.srt.layers.dp_attention import get_dp_tp_group
++
++    g = get_dp_tp_group()
++    if g.world_size <= 1:
++        return
++    bs = candidates.shape[0]
++    tp = target_probs.float().reshape(bs, -1, target_probs.shape[-1])
++    ai = accept_index.long().reshape(bs, -1)
++    acc_tok = torch.where(ai >= 0, predicts.long().reshape(-1)[ai.clamp(min=0)], torch.full_like(ai, -1))
++    comps = {
++        "cand": candidates.long().reshape(bs, -1),
++        "tgt": torch.cat([tp.argmax(-1), (tp.sum(-1) * 1e6).round().long(),
++                          (tp.max(-1).values * 1e9).round().long()], 1),
++        "num": accept_num.long().reshape(bs, -1),
++        "tok": acc_tok,
++    }
++    if _TPC[0] == 0:
++        print(f"[rheo-tp] rank {g.rank_in_group} initial_seed {torch.initial_seed()} "
++              f"ctr {[int(v) for v in _CTR.values()]} vseed {[int(v) for v in _VSEED.values()]}", flush=True)
++    names = list(comps)
++    allc = g.all_gather(torch.cat([comps[n] for n in names], 1).contiguous().unsqueeze(0), dim=0)
++    off, res = 0, {}
++    for n in names:
++        w = comps[n].shape[1]
++        part = allc[:, :, off:off + w]
++        res[n] = int((part != part[:1]).any(-1).any(0).sum())
++        off += w
++    _TPC[0] += 1
++    for n in names:
++        _TPD[n] = _TPD.get(n, 0) + res[n]
++    nb = max(res.values())
++    _TPC[1] += int(nb > 0)
++    _TPC[2] += nb
++    if _TPC[0] % 200 == 0 or (nb > 0 and _TPC[1] <= 5):
++        print(f"[rheo-tp] rank {g.rank_in_group} rounds {_TPC[0]} mismatch_rounds {_TPC[1]} "
++              f"mismatch_reqs {_TPC[2]} by_part {_TPD}", flush=True)
++
++
++_TPD = {}
++_ST = {}
++
++
++def _stats(rnd, candidates, accept_index, accept_token_num, target_probs=None):
++    """Analysis counters (GPU-side accumulation, printed every RHEO_STATS_EVERY rounds)."""
++    bs, N = candidates.shape
++    K, m = rnd.k, rnd.m
++    dev = candidates.device
++    f = rnd.tsi[:bs].long()
++    slot = f % K
++    g = (f - K).clamp_min(0)
++    step = torch.where(f < K, torch.zeros_like(f), 1 + g // (K * K))
++    beam = (g % (K * K)) // K
++    b = torch.arange(bs, device=dev).unsqueeze(1)
++    prow = torch.where(step == 0, b, bs + (step - 1) * (bs * K) + b * K + beam)
++    jrow = rnd.j[prow]
++    isy = (slot == m) & (jrow >= 0)
++    j0 = jrow == 0
++    onp = torch.zeros((bs, N), dtype=torch.bool, device=dev)
++    ai = accept_index.long()
++    valid = ai >= 0
++    onp.scatter_(1, (ai.clamp_min(0) % N), valid)
++    onp = onp[:, 1:]
++    c = torch.stack([
++        torch.tensor(float(bs), device=dev),
++        accept_token_num.float().sum(),
++        isy.float().sum(),                      # Y nodes kept in the tree
++        (isy & j0).float().sum(),               # ... whose Y is the draft's (m+1)-th token
++        (isy & onp).float().sum(),              # Y nodes on the accepted path
++        (slot < m).float().sum(),               # head nodes in tree
++        ((slot < m) & onp).float().sum(),
++        (slot > m).float().sum(),               # fill nodes in tree
++        ((slot > m) & onp).float().sum(),
++        (rnd.j[:bs] == 0).float().sum(),        # root Y == 2nd draft token
++        (step == 0).float().sum(),              # depth-1 nodes
++        step.float().sum(),
++        (jrow < 0).float().sum(),               # tree nodes whose parent pool had no sampled slot
++    ] + _mass(rnd, prow, target_probs, bs, N, K, m)).double()
++    key = str(dev)
++    _ST[key] = c if key not in _ST else _ST[key] + c
++    _ST[key + "_n"] = _ST.get(key + "_n", 0) + 1
++    every = int(os.environ.get("RHEO_STATS_EVERY", "500"))
++    if _ST[key + "_n"] % every == 0:
++        v = _ST[key].tolist()
++        R = max(v[0], 1)
++        print(f"[rheo-stats] rounds {int(_ST[key + '_n'])} reqs {int(v[0])} acc_drafts/req {v[1] / R:.3f} | "
++              f"tree/req: Y {v[2] / R:.2f} head {v[5] / R:.2f} fill {v[7] / R:.2f} depth1 {v[10] / R:.2f} "
++              f"mean_step {v[11] / max(v[2] + v[5] + v[7], 1):.2f} | Y==2nd(tree) {v[3] / max(v[2], 1):.3f} "
++              f"Y==2nd(root) {v[9] / R:.3f} | accepted/req: Y {v[4] / R:.3f} head {v[6] / R:.3f} fill {v[8] / R:.3f} | "
++              f"acc rate: Y {v[4] / max(v[2], 1):.3f} head {v[6] / max(v[5], 1):.3f} fill {v[8] / max(v[7], 1):.3f} | "
++              f"noY-parent nodes/req {v[12] / R:.3f}", flush=True)
++        if len(v) > 13:
++            nn = max(v[13], 1)
++            print(f"[rheo-mass] pooled nodes {int(v[13])} | target mass on draft rank1 {v[14] / nn:.3f} rank2 {v[15] / nn:.3f} "
++                  f"rank3-4 {v[16] / nn:.3f} rank5-S {v[17] / nn:.3f} outside-S {v[18] / nn:.3f} | "
++                  f"E[accept Y]=sum min(qt,p) {v[19] / nn:.3f} vs p(rank2) {v[15] / nn:.3f} | "
++                  f"sum min(qt,p) beyond rank4 {v[20] / nn:.3f}", flush=True)
++
++
++def _mass(rnd, prow, target_probs, bs, N, K, m):
++    """Target-law partition over the draft pool of every tree node that has children (one sample per parent)."""
++    par = _PAR.get("par")
++    if target_probs is None or par is None or par.shape != (bs, N):
++        return []
++    dev = prow.device
++    first = _PAR["first"]
++    if not bool(first.any()):
++        return []
++    pr = torch.zeros((bs, N), dtype=torch.long, device=dev)
++    pr[:, 1:] = prow                          # pool row of position p = pool of its parent
++    bidx = torch.arange(bs, device=dev).unsqueeze(1).expand(bs, N)[first]
++    ppos, prw = par[first], pr[first]
++    tpp = target_probs.float().view(bs, N, -1)[bidx, ppos]   # (n, V) target law at the parent
++    ids, qt, jr = rnd.ids[prw], rnd.qt[prw].float(), rnd.j[prw]
++    p = tpp.gather(1, ids)
++    hasy = (jr >= 0).float().unsqueeze(1)
++    mn = torch.minimum(qt, p) * hasy
++    return [torch.tensor(float(ids.shape[0]), device=dev), p[:, 0].sum(), p[:, 1].sum(), p[:, 2:K].sum(),
++            p[:, K:].sum(), (tpp.sum(1) - p.sum(1)).sum(), mn.sum(), mn[:, K:].sum()]
++
++
++_PAR = {}
++
++
++def set_parents(retrieve_next_token, retrieve_next_sibling):
++    """Record (parent position, is-first-child) for the stats (analysis only)."""
++    nxt = retrieve_next_token.long().cpu(); sib = retrieve_next_sibling.long().cpu()
++    bs, N = nxt.shape
++    par = torch.full((bs, N), -1, dtype=torch.long); first = torch.zeros((bs, N), dtype=torch.bool)
++    for b in range(bs):
++        for v in range(N):
++            c = int(nxt[b, v]); fst = True
++            while c != -1:
++                par[b, c] = v; first[b, c] = fst; fst = False; c = int(sib[b, c])
++    _PAR["par"] = par.to(retrieve_next_token.device); _PAR["first"] = first.to(retrieve_next_token.device)
++
++
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _lse_partial_kernel(x_ptr, stride, V, pm_ptr, ps_ptr, CHUNK: tl.constexpr, BLOCK: tl.constexpr, NSPLIT: tl.constexpr):
++    r = tl.program_id(0)
++    sp = tl.program_id(1)
++    o = tl.arange(0, BLOCK)
++    m = tl.full([BLOCK], float("-inf"), tl.float32)
++    acc = tl.zeros([BLOCK], tl.float32)
++    base = x_ptr + r.to(tl.int64) * stride
++    for off in range(0, CHUNK, BLOCK):
++        idx = sp * CHUNK + off + o
++        x = tl.load(base + idx, mask=(idx < V) & (off + o < CHUNK), other=float("-inf")).to(tl.float32)
++        mn = tl.maximum(m, x)
++        ms = tl.where(mn == float("-inf"), 0.0, mn)
++        acc = acc * tl.exp(m - ms) + tl.exp(x - ms)
++        m = mn
++    mx = tl.max(m, axis=0)
++    mxs = tl.where(mx == float("-inf"), 0.0, mx)
++    tl.store(pm_ptr + r * NSPLIT + sp, mx)
++    tl.store(ps_ptr + r * NSPLIT + sp, tl.sum(acc * tl.exp(m - mxs), axis=0))
++
++
++def row_logsumexp(x: torch.Tensor, nsplit: int = 16, block: int = 2048) -> torch.Tensor:
++    """fp32 logsumexp over the last dim of a [R, V] tensor (fp32/bf16/fp16), one read of x."""
++    R, V = x.shape
++    if x.stride(1) != 1:
++        x = x.contiguous()
++    chunk = triton.cdiv(triton.cdiv(V, nsplit), block) * block
++    pm = torch.empty((R, nsplit), dtype=torch.float32, device=x.device)
++    ps = torch.empty_like(pm)
++    if R:
++        _lse_partial_kernel[(R, nsplit)](x, x.stride(0), V, pm, ps, CHUNK=chunk, BLOCK=block, NSPLIT=nsplit, num_warps=4)
++    mx = pm.amax(1, keepdim=True)
++    return (mx + (ps * torch.exp(pm - mx)).sum(1, keepdim=True).log()).squeeze(1)
+--- a/sglang/srt/speculative/spec_utils.py
++++ b/sglang/srt/speculative/spec_utils.py
+@@ -570,6 +570,80 @@
+     return input_ids, hidden_states, topk_cs_p, tree_info
+ 
+ 
++def select_top_w_of_c(
++    i: int,
++    topk_p: torch.Tensor,
++    topk_index: torch.Tensor,
++    hidden_states: Optional[torch.Tensor],
++    scores: Optional[torch.Tensor],
++    W: int,
++    C: int,
++):
++    """Draft beam W < children C. topk_p/topk_index: (b, C) at i == 0, (b*W, C) later.
++    Tree info is padded to the stock (C beams x C children) layout; padded beams score -1."""
++    if i == 0:
++        b = topk_p.shape[0]
++        sc, sel = torch.topk(topk_p, W, dim=-1)  # the W best root children become beams
++        input_ids = torch.gather(topk_index, 1, sel).flatten()
++        if hidden_states is not None:
++            hidden_states = hidden_states.repeat_interleave(W, dim=0)
++        par = torch.zeros((b, C + 1), dtype=torch.long, device=topk_p.device)
++        par[:, 0] = -1
++        par[:, 1 : W + 1] = sel
++        return input_ids, hidden_states, sc, (topk_p.unsqueeze(1), topk_index, par)
++    b = topk_p.shape[0] // W
++    expand = scores.unsqueeze(2) * topk_p.view(b, W, C)  # (b, W, C)
++    cs_p, cs_idx = torch.topk(expand.flatten(1), W, dim=-1)  # (b, W)
++    ti = topk_index.view(b, W * C)
++    input_ids = torch.gather(ti, 1, cs_idx).flatten()
++    if hidden_states is not None and hidden_states.shape[0] > 0:
++        off = torch.arange(0, b * W, W, device=cs_idx.device).repeat_interleave(W)
++        hidden_states = hidden_states[cs_idx.flatten() // C + off]
++    pad_s = expand.new_full((b, C, C), -1.0)
++    pad_s[:, :W] = expand
++    pad_t = ti.new_zeros((b, C * C))
++    pad_t[:, : W * C] = ti
++    par = cs_idx + (C * C * (i - 1) + C)  # flat index in the padded layout (beam w child c -> w*C + c)
++    par = torch.cat([par, par[:, :1].expand(b, C - W)], dim=1)
++    return input_ids, hidden_states, cs_p, (pad_s, pad_t, par)
++
++
++def select_top_k_tokens_hedge(
++    i: int,
++    topk_p: torch.Tensor,
++    topk_index: torch.Tensor,
++    hidden_states: torch.Tensor,
++    scores: torch.Tensor,
++    topk: int,
++    chain_on: bool,
++):
++    """Hedged tree: the chain child (beam 0, slot 0) gets a selection-only bonus (+2 > any path prob), so it is
++    always beam 0 and always in the final top-(N-1); the carried scores stay the real path probs."""
++    if i == 0:
++        input_ids, hidden_states, sc, tree_info = _select_top_k_tokens_first(
++            topk_p, topk_index, hidden_states, topk
++        )
++        if chain_on:
++            sl = tree_info[0].clone()
++            sl[:, 0, 0] += 2.0
++            tree_info = (sl, tree_info[1], tree_info[2])
++        return input_ids, hidden_states, sc, tree_info
++    b = topk_p.shape[0] // topk
++    expand = scores.unsqueeze(2) * topk_p.view(b, topk, topk)
++    sel = expand
++    if chain_on:
++        sel = expand.clone()
++        sel[:, 0, 0] += 2.0
++    _, cs_idx = torch.topk(sel.flatten(1), topk, dim=-1)  # sorted: the chain child lands at beam 0
++    cs_p = torch.gather(expand.flatten(1), 1, cs_idx)
++    ti = topk_index.view(b, topk * topk)
++    input_ids = torch.gather(ti, 1, cs_idx).flatten()
++    if hidden_states is not None and hidden_states.shape[0] > 0:
++        off = torch.arange(0, b * topk, topk, device=cs_idx.device).repeat_interleave(topk)
++        hidden_states = hidden_states[cs_idx.flatten() // topk + off]
++    return input_ids, hidden_states, cs_p, (sel, ti, cs_idx + (topk * topk * (i - 1) + topk))
++
++
+ def select_top_k_tokens(
+     i: int,
+     topk_p: torch.Tensor,
+@@ -1326,7 +1400,9 @@
+         )
+ 
+         spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
++        _off = torch.arange(bs, device=accept_index.device, dtype=accept_index.dtype) * draft_token_num
+         commit_gdn_replayssm_fold_after_verify(
++            accept_path=(accept_index[:bs] - _off[:, None]).clamp_(min=0).to(torch.int32),
+             spec_state=spec_state,
+             state_batch_indices=replay_state_indices,
+             accept_lens=accept_lens,
